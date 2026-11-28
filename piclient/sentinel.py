@@ -1,8 +1,15 @@
 import os
 import json
 import time
-from threading import Timer
+from threading import Lock, Timer
 import datapoolclient
+
+# Behaviour settings
+SETTINGS={
+    'CAPTURE_LIGHT_ON_TIME':20,
+    'MOTION_ALARM_ON_TIME':2,
+    'VIDEO_DURATION':10
+}
 
 # Pi location
 DEFAULT_LOCATION={
@@ -100,6 +107,7 @@ if bme280Ok==True:
 # ========== Entry template consisting of the selector fields, settings and status fields ==========
 # selector
 entry={'Settings||Group':TOWN,'Settings||Folder':ADDRESS,'Settings||Name':LOCATION,'Status||Group':TOWN,'Status||Folder':ADDRESS,'Status||Name':LOCATION}
+entry['Date']=''
 # settings
 entry['Settings||Content||Settings||mode||@function']='select'
 entry['Settings||Content||Settings||mode||@value']='sms'
@@ -244,6 +252,10 @@ def setEntry(key,value):
         else:
             entry[key]=str(value)
 leds={}
+ledTimerLock=Lock()
+ledTimers={}
+ledTimerGenerations={}
+ledTimerRestoreValues={}
 
 def initOutputs():
     global leds
@@ -267,20 +279,64 @@ def writeOutputs(response):
                     print(key+str(value))
 
 def setLed(key,value):
-    global leds
     if key in leds:
-        try:
-            isOn = int(value) > 0
-        except (TypeError, ValueError):
-            if isinstance(value,str):
-                isOn=value.strip().lower() in ('1','true','on','yes')
+        isOn=ledValue(key,value)
+        if isOn is None:
+            return
+        with ledTimerLock:
+            if key in ledTimers:
+                ledTimerRestoreValues[key]=isOn
+                applyLedState(key,True)
             else:
-                datapoolclient.addLog({'error':'Invalid LED value','key':key,'value':str(value)})
+                applyLedState(key,isOn)
+                invalidateLedTimer(key)
+
+def ledValue(key,value):
+    try:
+        return int(value)>0
+    except (TypeError,ValueError):
+        if isinstance(value,str):
+            return value.strip().lower() in ('1','true','on','yes')
+        datapoolclient.addLog({'error':'Invalid LED value','key':key,'value':str(value)})
+        return None
+
+def applyLedState(key,isOn):
+    if isOn:
+        leds[key].on()
+    else:
+        leds[key].off()
+
+def invalidateLedTimer(key):
+    ledTimerGenerations[key]=ledTimerGenerations.get(key,0)+1
+    timer=ledTimers.pop(key,None)
+    ledTimerRestoreValues.pop(key,None)
+    if timer is not None:
+        timer.cancel()
+
+def restoreLedIfCurrent(key,generation):
+    with ledTimerLock:
+        if ledTimerGenerations.get(key)!=generation:
+            return
+        try:
+            isOn=ledValue(key,ledTimerRestoreValues[key])
+            if isOn is None:
                 return
-        if isOn:
-            leds[key].on()
-        else:
-            leds[key].off()
+            applyLedState(key,isOn)
+        finally:
+            ledTimers.pop(key,None)
+            ledTimerRestoreValues.pop(key,None)
+
+def setLedTemporarily(key,duration):
+    originalValue=entry[key]
+    with ledTimerLock:
+        applyLedState(key,True)
+        invalidateLedTimer(key)
+        generation=ledTimerGenerations[key]
+        ledTimerRestoreValues[key]=originalValue
+        timer=Timer(duration,restoreLedIfCurrent,args=(key,generation))
+        timer.daemon=True
+        ledTimers[key]=timer
+        timer.start()
 
 # ===================================== Sensors ===================================
 
@@ -308,17 +364,26 @@ if cameraOk==True:
     camera=Picamera2()
 
 busyCapturing=False
+captureLock=Lock()
 serverConnectionFailure=False
+
+def temporaryCaptureLight():
+    lightKey='Settings||Content||Settings||light||@value'
+    mode=entry['Settings||Content||Settings||mode||@value']
+    activateLight=mode!='idle' and mode!='capture' and mode!='video'
+    if activateLight:
+        setLedTemporarily(lightKey,SETTINGS['CAPTURE_LIGHT_ON_TIME'])
 
 def capture(filename):
     global busyCapturing
-    if busyCapturing==False:
-        busyCapturing=True
+    if not captureLock.acquire(blocking=False):
+        datapoolclient.addLog({'info':'Too busy, skipped capturing'})
+        return
+    busyCapturing=True
+    try:
         try:
             activateCamera=entry['Settings||Content||Settings||mode||@value']!='idle'
-            # Activate light
-            if activateCamera and entry['Settings||Content||Settings||mode||@value']!='capture' and entry['Settings||Content||Settings||mode||@value']!='video':
-                setLed('Settings||Content||Settings||light||@value',1)
+            temporaryCaptureLight()
             # Prepare capture entry
             captureEntry=readInputs()
             if (activateCamera and cameraOk==True):
@@ -341,7 +406,7 @@ def capture(filename):
                     videoFile=dirs['media']+'/'+filename+'_'+str(int(time.time()))+'_1.mp4'
                     output=FfmpegOutput(videoFile,audio=False)
                     camera.start_recording(encoder,output)
-                    time.sleep(5)
+                    time.sleep(SETTINGS['VIDEO_DURATION'])
                     camera.stop_recording()
                     mediaItems2stack(captureEntry,[videoFile])
                 else:
@@ -369,36 +434,33 @@ def capture(filename):
                 except Exception as e:
                     datapoolclient.addLog({'error':'Camera stop failed','exception':repr(e)})
             time.sleep(3)
-            busyCapturing=False
-    else:
-        datapoolclient.addLog({'info':'Too busy, skipped capturing'})
+    finally:
+        busyCapturing=False
+        captureLock.release()
  
 # ===================================== Behaviour =================================
 
+def temporaryMotionAlarm(mode):
+    alarmKey='Settings||Content||Settings||alarm||@value'
+    activateAlarm=mode=='alarm'
+    if activateAlarm:
+        setLedTemporarily(alarmKey,SETTINGS['MOTION_ALARM_ON_TIME'])
+
 def motionA():
     #print('Motion A')
-    if entry['Settings||Content||Settings||mode||@value']=='alarm':
-        setLed('Settings||Content||Settings||alarm||@value',1)
+    mode=entry['Settings||Content||Settings||mode||@value']
+    temporaryMotionAlarm(mode)
+    if mode in ('alarm','sms'):
         setEntry('Status||Content||Status||escalate||@value',1)
+    if mode=='alarm':
         activityType='alarm';
-    elif entry['Settings||Content||Settings||mode||@value']=='sms':
-        setEntry('Status||Content||Status||escalate||@value',1)
+    elif mode=='sms':
         activityType='sms';
     else:
         activityType='motion'
     addActivity(2,activityType)
     capture('motionA')
     setEntry('Status||Content||Status||escalate||@value',0)
-    # reset alarm
-    if (int(entry['Settings||Content||Settings||alarm||@value'])==1):
-        setLed('Settings||Content||Settings||alarm||@value',1)
-    else:
-        setLed('Settings||Content||Settings||alarm||@value',0)
-    # reset light
-    if (int(entry['Settings||Content||Settings||light||@value'])==1):
-        setLed('Settings||Content||Settings||light||@value',1)
-    else:
-        setLed('Settings||Content||Settings||light||@value',0)
     
 def motionB():
     #print('Motion B')
@@ -467,49 +529,56 @@ def mediaItems2stack(captureEntry,mediaFiles):
         setEntry('Status||Content||Status||Msg||@value','')
     
 def statusPolling():
-    addActivity(-1,'polling')
-    addActivityB(-1,'polling')
-    if busyCapturing==False and serverConnectionFailure==False:
-        # select if activity during status polling should be treated as signal
-        setEntry('Status||Content||Status||activity||@isSignal','0')
-        setEntry('Status||Content||Status||activityB||@isSignal','1')
-        captureEntry=readInputs()
-        # finalize entry
-        captureEntry['Tag']='status'
-        captureEntry['lifetime']=300
-        datapoolclient.add2stack(captureEntry)
-        # reset to stadard if activity should be treated as signal
-        setEntry('Status||Content||Status||activity||@isSignal','1')
-        setEntry('Status||Content||Status||activityB||@isSignal','1')
-        t=Timer(7.9,statusPolling)
-    else:
-        t=Timer(21.9,statusPolling)
-    t.start()
-statusPolling()
+    nextDelay=21.9
+    try:
+        addActivity(-1,'polling')
+        addActivityB(-1,'polling')
+        if busyCapturing==False and serverConnectionFailure==False:
+            # select if activity during status polling should be treated as signal
+            try:
+                setEntry('Status||Content||Status||activity||@isSignal','0')
+                setEntry('Status||Content||Status||activityB||@isSignal','1')
+                captureEntry=readInputs()
+                # finalize entry
+                captureEntry['Tag']='status'
+                captureEntry['lifetime']=300
+                datapoolclient.add2stack(captureEntry)
+            finally:
+                # reset to standard if activity should be treated as signal
+                setEntry('Status||Content||Status||activity||@isSignal','1')
+                setEntry('Status||Content||Status||activityB||@isSignal','1')
+            nextDelay=7.9
+    finally:
+        Timer(nextDelay,statusPolling).start()
+
+Timer(0,statusPolling).start()
 
 def stackProcessingLoop():
     global serverConnectionFailure
-    answer=datapoolclient.processStack()
-    #print(datapoolclient.response)
-    #print(answer)
-    if type(answer) is bool:
-        if answer==True:
-            # Stack is empty
-            serverConnectionFailure=False
-            t=Timer(1,stackProcessingLoop)
-            writeOutputs(datapoolclient.response)
+    nextDelay=30.0
+    try:
+        answer=datapoolclient.processStack()
+        #print(datapoolclient.response)
+        #print(answer)
+        if type(answer) is bool:
+            if answer==True:
+                # Stack is empty
+                serverConnectionFailure=False
+                writeOutputs(datapoolclient.response)
+                nextDelay=1
+            else:
+                # Server answer missing
+                serverConnectionFailure=True
+                datapoolclient.addLog({'error':'Server connection failure, status polling turned off for the time being'})
         else:
-            # Server answer missing
-            serverConnectionFailure=True
-            datapoolclient.addLog({'error':'Server connection failure, status polling turned off for the time being'})
-            t=Timer(30.0,stackProcessingLoop)
-    else:
-        # Normal stack processing
-        serverConnectionFailure=False
-        writeOutputs(datapoolclient.response)
-        t=Timer(1.4,stackProcessingLoop)
-    t.start()
-stackProcessingLoop()
+            # Normal stack processing
+            serverConnectionFailure=False
+            writeOutputs(datapoolclient.response)
+            nextDelay=1.4
+    finally:
+        Timer(nextDelay,stackProcessingLoop).start()
+
+Timer(0,stackProcessingLoop).start()
 
 # ==== periodic capturing =========================================================
 ticks=0
